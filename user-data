@@ -1,0 +1,158 @@
+#cloud-config
+# UniFi OS Server auf Ubuntu 26.04 LTS (NoCloud)
+# Vor dem ersten Boot anpassen: alle Stellen mit "ANPASSEN".
+
+hostname: unifi
+fqdn: unifi.example.lan            # ANPASSEN
+manage_etc_hosts: true
+timezone: Europe/Berlin
+
+users:
+  - name: unifiadmin
+    gecos: UniFi Admin
+    groups: [adm, sudo]
+    shell: /bin/bash
+    sudo: "ALL=(ALL) NOPASSWD:ALL"
+    lock_passwd: true
+    ssh_authorized_keys:
+      - ssh-ed25519 AAAA_DEIN_PUBLIC_KEY user@host   # ANPASSEN, sonst kein Login
+
+ssh_pwauth: false
+disable_root: true
+
+swap:
+  filename: /swapfile
+  size: 2G
+  maxsize: 2G
+
+package_update: true
+package_upgrade: true
+packages:
+  - podman
+  - uidmap
+  - passt
+  - slirp4netns
+  - iptables
+  - ca-certificates
+  - curl
+  - jq
+  - ufw
+  - qemu-guest-agent               # nur für KVM/Proxmox relevant, sonst harmlos
+
+write_files:
+  - path: /etc/sysctl.d/90-swappiness.conf
+    content: |
+      vm.swappiness=15
+
+  - path: /usr/local/sbin/setup-uosserver
+    permissions: "0755"
+    content: |
+      #!/usr/bin/env bash
+      # Firewall + UniFi OS Server. Kann gefahrlos erneut gestartet werden.
+      set -euo pipefail
+      export HOME=/root
+
+      # Netze, die SSH und die Weboberfläche erreichen dürfen (ANPASSEN / enger fassen)
+      ADMIN_NETS=(10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 fc00::/7 fe80::/10)
+      WEB_PORT=11443
+
+      log() { echo "[setup-uosserver] $*"; }
+      die() { log "FEHLER: $*" >&2; exit 1; }
+
+      [[ $EUID -eq 0 ]] || die "bitte mit sudo starten"
+
+      # --- Firewall -------------------------------------------------------------
+      ufw default deny incoming
+      ufw default allow outgoing
+      for net in "${ADMIN_NETS[@]}"; do
+        ufw allow from "$net" to any port 22 proto tcp comment 'SSH'
+        ufw allow from "$net" to any port "$WEB_PORT" proto tcp comment 'UniFi OS Web-UI'
+      done
+      ufw allow 8080/tcp      comment 'UniFi Inform'
+      ufw allow 3478/udp      comment 'UniFi STUN'
+      ufw allow 10001/udp     comment 'UniFi Discovery'
+      ufw allow 10003/udp     comment 'UniFi Discovery (UOS)'
+      ufw allow 6789/tcp      comment 'UniFi Speedtest'
+      ufw allow 5514/udp      comment 'UniFi Syslog'
+      ufw allow 28082/tcp     comment 'UniFi Capture/Support-Dateien'
+      # Nur bei Bedarf:
+      # ufw allow 8444/tcp      comment 'Gaesteportal HTTPS'
+      # ufw allow 8880:8882/tcp comment 'Gaesteportal HTTP'
+      # ufw allow 5671/tcp      comment 'Traffic Flows von UXG-Gateways'
+      ufw --force enable
+
+      # --- Installation ---------------------------------------------------------
+      if command -v uosserver >/dev/null; then
+        log "UniFi OS Server ist bereits installiert, überspringe Installation"
+      else
+        case "$(dpkg --print-architecture)" in
+          amd64) platform=linux-x64 ;;
+          arm64) platform=linux-arm64 ;;
+          *) die "Architektur wird nicht unterstützt" ;;
+        esac
+
+        # Der Installer braucht rund 2 GB in /tmp; als tmpfs ist es evtl. zu klein.
+        if [[ "$(findmnt -n -o FSTYPE /tmp || true)" == tmpfs ]]; then
+          mount -o remount,size=4G /tmp
+        fi
+
+        workdir=$(mktemp -d /var/tmp/uosserver.XXXXXX)
+        trap 'rm -rf "$workdir"' EXIT
+        installer="$workdir/unifi-os-server.bin"
+
+        api="https://fw-update.ubnt.com/api/firmware-latest?filter=eq~~product~~unifi-os-server&filter=eq~~platform~~${platform}"
+        curl -fsSL --retry 5 --retry-all-errors -o "$workdir/fw.json" "$api"
+        # Plattform explizit auswählen, statt sich auf den ersten Treffer zu verlassen
+        read -r version sha url < <(jq -r --arg p "$platform" '
+          [._embedded.firmware[] | select(.platform == $p)][0]
+          | select(. != null)
+          | "\(.version) \(.sha256_checksum) \(._links.data.href)"' "$workdir/fw.json") \
+          || die "kein Installer für $platform in der Firmware-API gefunden"
+        [[ "$sha" =~ ^[0-9a-f]{64}$ && "$url" == https://fw-download.ubnt.com/* ]] \
+          || die "unerwartete Antwort der Firmware-API"
+
+        log "Lade UniFi OS Server $version"
+        curl -fsSL --retry 5 --retry-all-errors -o "$installer" "$url"
+        echo "$sha  $installer" | sha256sum -c - || die "Prüfsumme stimmt nicht"
+        chmod 0700 "$installer"
+
+        # 6.x kennt --non-interactive, ältere Versionen fragen nach "y"
+        help_text=$("$installer" --help 2>&1 </dev/null || true)
+        if [[ "$help_text" == *--non-interactive* ]]; then
+          "$installer" --non-interactive </dev/null
+        else
+          printf 'y\n' | "$installer"
+        fi
+
+        # Der Installer kann trotz Fehler mit 0 enden, daher selbst prüfen
+        hash -r
+        command -v uosserver >/dev/null || die "Installation fehlgeschlagen, siehe Ausgabe oben"
+      fi
+
+      getent group uosserver >/dev/null && usermod -aG uosserver unifiadmin
+      systemctl enable --now uosserver uosserver-updater
+
+      # --- Funktionsprüfung -----------------------------------------------------
+      ip=$(ip -4 route get 1.1.1.1 | sed -n 's/.* src \([0-9.]*\).*/\1/p')
+      log "Warte auf https://$ip:$WEB_PORT (max. 10 Minuten)"
+      for _ in {1..60}; do
+        if curl -ksS --max-time 5 -o /dev/null "https://$ip:$WEB_PORT/" 2>/dev/null; then
+          log "Fertig: https://$ip:$WEB_PORT"
+          uosserver version || true
+          exit 0
+        fi
+        sleep 10
+      done
+      die "Web-UI antwortet nicht. Prüfen: systemctl status uosserver; ss -tulnp"
+
+runcmd:
+  - [sysctl, --system]
+  - [/usr/local/sbin/setup-uosserver]
+
+# Neustart ganz am Ende, nur falls ein Update (z. B. Kernel) ihn verlangt
+power_state:
+  mode: reboot
+  message: Neustart nach Systemupdates
+  condition: [test, -f, /var/run/reboot-required]
+
+final_message: "cloud-init nach $UPTIME s beendet. Log: /var/log/cloud-init-output.log"

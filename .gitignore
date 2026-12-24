@@ -1,0 +1,5 @@
+# Personalised copies and build output
+/local/
+*.iso
+*.img
+*.qcow2
