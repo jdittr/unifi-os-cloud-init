@@ -151,3 +151,7 @@ sudo rm /var/lib/libvirt/images/unifi.qcow2 /var/lib/libvirt/images/unifi-seed.i
 Then repeat steps 2 and 3.
 
 Don't clone an installed VM to get a second server. Clones share their remote access tokens, [according to Ubiquiti](https://help.ui.com/hc/en-us/articles/34210126298775-Self-Hosting-UniFi). Create a new VM with its own `instance-id` in `meta-data` instead.
+
+## License
+
+[MIT](LICENSE)
